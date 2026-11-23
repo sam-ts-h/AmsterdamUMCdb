@@ -2,11 +2,13 @@ import pandas as pd
 from google.cloud import bigquery
 from cohort import client, getCohort, datasetId
 #window before extube for measurements
-hoursBefore = 24
+hoursBefore = 27
 #admission time (very long)
 admissionHours = 24 * 365
 #to prevent leakage as said by ta
 gapHours = 3
+#block1 is 27h-21h before extubation..block4 9h-3h
+blockHours = 6
 
 cardiac_variables = {
     "heart_rate": [3027018, 21490872],
@@ -359,7 +361,7 @@ def getRecords(goldStandard, names, hours):
       WHERE provider_id IS NOT NULL AND procedure_concept_id IN ({tableIds["procedure_occurrence"]})
     )
     SELECT cohort.visitId AS visit_occurrence_id, cohort.attemptNumber, records.conceptId, records.sourceValue, records.startTime AS time,
-      records.number, records.answer, records.answerText, records.unit
+      TIMESTAMP_DIFF(cohort.extubationTime, records.startTime, SECOND) / 3600 AS hoursToExtubation, records.number, records.answer, records.answerText, records.unit
     FROM cohort
     JOIN records ON records.visit_occurrence_id = cohort.visitId
     AND records.startTime <= TIMESTAMP_SUB(cohort.extubationTime, INTERVAL {gapHours} HOUR)
@@ -417,6 +419,53 @@ def getNumerical(records):
         aggregates.loc[aggregates[f"{name}_count"] == 1, f"{name}_trend"] = float("nan")
         numerical = numerical.merge(aggregates.reset_index(), on=extubationKeys, how="left")
     return numerical
+
+blockCount = (hoursBefore - gapHours) // blockHours
+
+def getBlocks(records):
+    #measured often enough
+    #median per extubation at least one measurement per block
+    #labs and weight no get block
+    blockVariables = []
+    for name in records["name"].unique():
+        counts = records[records["name"] == name].groupby(extubationKeys)["number"].count()
+        if counts.median() >= blockCount:
+            blockVariables.append(name)
+    print(f"block variables: {blockVariables}")
+    blockRecords = records[records["name"].isin(blockVariables)]
+    blocks = blockRecords[extubationKeys].drop_duplicates()
+    for name in blockVariables:
+        isName = blockRecords["name"] == name
+        for block in range(1, blockCount + 1):
+            blockStart = hoursBefore - (block - 1) * blockHours
+            blockEnd = blockStart - blockHours
+            inBlock = isName & (blockRecords["hoursToExtubation"] < blockStart) & (blockRecords["hoursToExtubation"] >= blockEnd)
+            numbers = blockRecords[inBlock].groupby(extubationKeys)["number"]
+            aggregates = pd.DataFrame({
+                f"{name}_block{block}_mean": numbers.mean(),
+                f"{name}_block{block}_std": numbers.std(),
+            })
+            blocks = blocks.merge(aggregates.reset_index(), on=extubationKeys, how="left")
+        #trend is slope of straight line through blocks
+        present = 0
+        blockSum = 0
+        meanSum = 0
+        for block in range(1, blockCount + 1):
+            mean = blocks[f"{name}_block{block}_mean"]
+            present = present + mean.notna()
+            blockSum = blockSum + block * mean.notna()
+            meanSum = meanSum + mean.fillna(0)
+        blockAverage = blockSum / present
+        meanAverage = meanSum / present
+        top = 0
+        bottom = 0
+        for block in range(1, blockCount + 1):
+            mean = blocks[f"{name}_block{block}_mean"]
+            top = top + ((block - blockAverage) * (mean - meanAverage)).fillna(0)
+            bottom = bottom + (block - blockAverage) ** 2 * mean.notna()
+        blocks[f"{name}_block_trend"] = top / bottom
+        blocks.loc[present < 2, f"{name}_block_trend"] = float("nan")
+    return blocks
 
 def getOrdinal(records):
     numberRecordList = []
@@ -522,13 +571,15 @@ def getFeatures(goldStandard):
     isFlag = allRecords["name"].isin(flagNames)
     isOrdinal = allRecords["name"].isin(answerNumbers.keys())
     isCategory = allRecords["name"].isin(answerCategories.keys())
-    numerical = getNumerical(allRecords[~isFlag & ~isOrdinal & ~isCategory])
+    numericalRecords = allRecords[~isFlag & ~isOrdinal & ~isCategory]
+    numerical = getNumerical(numericalRecords)
     ordinal = getOrdinal(allRecords)
     categories = getCategories(allRecords)
     flags = getFlags(allRecords[isFlag])
+    blocks = getBlocks(numericalRecords)
 
     features = goldStandard.copy()
-    for part in [numerical, ordinal, categories, flags]:
+    for part in [numerical, ordinal, categories, flags, blocks]:
         features = features.merge(part, on=extubationKeys, how="left")
     #no record means no diagnosis or medication, also when nobody in the cohort has it
     for name in flagNames:
