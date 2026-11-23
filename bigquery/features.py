@@ -5,6 +5,8 @@ from cohort import client, getCohort, datasetId
 hoursBefore = 24
 #admission time (very long)
 admissionHours = 24 * 365
+#to prevent leakage as said by ta
+gapHours = 3
 
 cardiac_variables = {
     "heart_rate": [3027018, 21490872],
@@ -349,7 +351,7 @@ def getRecords(goldStandard, names, hours):
       SELECT visit_occurrence_id, drug_concept_id, drug_source_value, drug_exposure_start_datetime, drug_exposure_end_datetime,
         NULL, NULL, NULL, NULL
       FROM drug_exposure
-      WHERE provider_id IS NOT NULL AND drug_concept_id IN ({tableIds["drug_exposure"]})
+      WHERE provider_id IS NULL AND drug_concept_id IN ({tableIds["drug_exposure"]})
       UNION ALL
       SELECT visit_occurrence_id, procedure_concept_id, procedure_source_value, procedure_datetime, procedure_datetime,
         quantity, NULL, NULL, NULL
@@ -360,7 +362,7 @@ def getRecords(goldStandard, names, hours):
       records.number, records.answer, records.answerText, records.unit
     FROM cohort
     JOIN records ON records.visit_occurrence_id = cohort.visitId
-    AND records.startTime <= cohort.extubationTime
+    AND records.startTime <= TIMESTAMP_SUB(cohort.extubationTime, INTERVAL {gapHours} HOUR)
     AND (records.endTime IS NULL OR records.endTime >= TIMESTAMP_SUB(cohort.extubationTime, INTERVAL {hours} HOUR))
     """
     recordsConfig = bigquery.QueryJobConfig(default_dataset=datasetId, maximum_bytes_billed=40 * 1024**3)
