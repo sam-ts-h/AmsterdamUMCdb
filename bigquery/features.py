@@ -621,7 +621,7 @@ modelGroups = {
 #engineered so we need to add it explicitly to groups
 extraGroups = {
     "neuro": ["gcs_total", "pupil_right_reactive_last", "pupil_left_reactive_last", "pupil_right_size_last", "pupil_left_size_last", "pupil_both_reactive", "pupil_any_unreactive", "pupil_size_mean", "pupil_size_difference"],
-    "pulmonary": ["rsbi", "pf_ratio"],
+    "pulmonary": ["rsbi"],
     #no records in last 24h so as yes/no over the admission in every model
     "demographic": ["age", "comorbidity_count", "has_comorbidity", "ventilation_hours", "bmi", "acute_heart_failure", "cardiogenic_shock"],
 }
