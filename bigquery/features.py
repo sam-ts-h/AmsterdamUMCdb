@@ -9,6 +9,8 @@ admissionHours = 24 * 365
 gapHours = 3
 #block1 is 27h-21h before extubation..block4 9h-3h
 blockHours = 6
+#forward fill
+fillHours = 48
 
 cardiac_variables = {
     "heart_rate": [3027018, 21490872],
@@ -38,7 +40,8 @@ neurological_variables = {
     "eye_pupillary ": [21491763, 21490963],
     "eye_diameter ": [3026611, 3010321],
     "epileptic_seizure": [4197485],
-    "temperature": [21490588, 21490870, 21490586, 3022060,3025163,3025085]
+    #Temp Lies 4189949 added
+    "temperature": [21490588, 21490870, 21490586, 3022060,3025163,3025085, 4189949]
 }
 demographic_variables = {
     "male": [8507],
@@ -72,7 +75,8 @@ sepsis_variables = {
     'suspected_sepsis': [44808681],
             #temp Oesophagus, Blaas, Bloed, Rectaal, oraal, oor, axillair
     #oraal 3006322 left out as in feature engineering notebook
-    'temperature': [21490588, 21490870, 21490586, 3022060,3025163,3025085],
+    #Temp Lies 4189949 added
+    'temperature': [21490588, 21490870, 21490586, 3022060,3025163,3025085, 4189949],
             #Leuco's (bloed), Leucocyten zelfde concept-id
     'leukocytes': [3010813],
             #lactaat (bloed), Lactaat, laktaat Astrup
@@ -142,7 +146,11 @@ conditionVariables = [
     "epileptic_seizure",
     "sepsis_diagnosis",
     "pneumonia", "copd",
-    "kidney ", "cardiovascular ", "artial_fibrilation ", "diabetes1 ", "hypertension ",
+    #delirium is added (NEURO)
+    "delirium", "resuscitation",
+    #artial_fibrilation out same concept 313217
+    # is no data before icu visit?
+    "kidney ", "cardiovascular ", "diabetes1 ", "hypertension ",
 ]
 drugVariables = [
     "vasoactive_support", "antibiotics",
@@ -154,10 +162,23 @@ procedureVariables = [
 nullProviderMeasurementVariables = [
     "weight ", "height",
 ]
-personVariables = [
-    "male", "female", "european", "african", "nepalese", "japanese", "chinese",
+#observation with provider_id IS NULL
+nullProviderObservationVariables = [
+    "dialysis_line",
 ]
-allVariables = {**cardiac_variables, **neurological_variables, **demographic_variables, **sepsis_variables, **pulmonary_variables}
+personVariables = [
+    #female out as 1 - male
+    "male", "european", "african", "nepalese", "japanese", "chinese",
+]
+#own additions
+#dialysis line during admission show kidney failure
+extra_variables = {
+    "dialysis_line": [42539300],
+    "delirium": [373995],
+    #na reanimatie and na cardiac arrest
+    "resuscitation": [44783658, 4120088],
+}
+allVariables = {**cardiac_variables, **neurological_variables, **demographic_variables, **sepsis_variables, **pulmonary_variables, **extra_variables}
 
 #feature engineering notebook mapping answers to id with meaning
 answerNumbers = {
@@ -309,6 +330,7 @@ unitConversions = {
 validSourceValues = {
     "heart_rate": ["IABP HF", "PiCCO HF Hartfrequentie", "Hartfrequentie"],
     "airway_suctioning": ["Aantal Bronchiaaltoilet"],
+    "dialysis_line": ["Anatomic location: Dialyselijn Femoralis", "Anatomic location: Dialyselijn Jugularis", "Anatomic location: Dialyselijn Subclavia"],
 }
 
 extubationKeys = ["visit_occurrence_id", "attemptNumber"]
@@ -316,7 +338,7 @@ extubationKeys = ["visit_occurrence_id", "attemptNumber"]
 def getRecords(goldStandard, names, hours):
     #concept ids per table
     tableIds = {}
-    for table, tableVariables in [("measurement", measurementVariables), ("observation", observationVariables), ("condition_occurrence", conditionVariables), ("drug_exposure", drugVariables), ("procedure_occurrence", procedureVariables), ("nullProviderMeasurement", nullProviderMeasurementVariables)]:
+    for table, tableVariables in [("measurement", measurementVariables), ("observation", observationVariables), ("condition_occurrence", conditionVariables), ("drug_exposure", drugVariables), ("procedure_occurrence", procedureVariables), ("nullProviderMeasurement", nullProviderMeasurementVariables), ("nullProviderObservation", nullProviderObservationVariables)]:
         idList = ["NULL"]
         for name in names:
             if name in tableVariables:
@@ -344,6 +366,11 @@ def getRecords(goldStandard, names, hours):
         value_as_number, value_as_concept_id, TRIM(value_source_value), unit_source_value
       FROM observation
       WHERE provider_id IS NOT NULL AND observation_concept_id IN ({tableIds["observation"]})
+      UNION ALL
+      SELECT visit_occurrence_id, observation_concept_id, observation_source_value, observation_datetime, observation_datetime,
+        value_as_number, value_as_concept_id, TRIM(value_source_value), unit_source_value
+      FROM observation
+      WHERE provider_id IS NULL AND observation_concept_id IN ({tableIds["nullProviderObservation"]})
       UNION ALL
       SELECT visit_occurrence_id, condition_concept_id, condition_source_value, COALESCE(condition_start_datetime, TIMESTAMP(condition_start_date)), condition_end_datetime,
         NULL, NULL, NULL, NULL
@@ -513,18 +540,19 @@ def getFlags(records):
 
 def getExtraFeatures(features, records):
     #from feature engineering notebook::
-    features["gcs_total"] = features["gcs_motor_last"] + features["gcs_verbal_last"] + features["gcs_eye_last"]
-    comorbidityColumns = ["kidney ", "cardiovascular ", "artial_fibrilation ", "diabetes1 ", "hypertension "]
+    #without verbal as intubated cant talk
+    features["gcs_total"] = features["gcs_motor_last"] + features["gcs_eye_last"]
+    comorbidityColumns = ["kidney ", "cardiovascular ", "diabetes1 ", "hypertension "]
     features["comorbidity_count"] = features[comorbidityColumns].sum(axis=1)
     features["has_comorbidity"] = (features["comorbidity_count"] > 0).astype(int)
     #from comments in pulmonary_variables::
     features["rsbi"] = features["respiratory_rate_last"] / (features["tidal_volume_last"] / 1000)
     features["bmi"] = features["weight _last"] / (features["height_last"] / 100) ** 2
-    features["ventilation_hours"] = (features["extubationTime"] - features["startTime"]).dt.total_seconds() / 3600
+    #at prediction time
+    features["ventilation_hours"] = (features["extubationTime"] - features["startTime"]).dt.total_seconds() / 3600 - gapHours
 
     records = records.sort_values("time")
     suctioning = records[records["name"] == "airway_suctioning"]
-    seizures = records[records["name"] == "epileptic_seizure"]
     modes = records[records["name"] == "mechanical_ventilation"]
     #pupils per side right /left have own concept id
     reactions = records[records["name"] == "eye_pupillary "].copy()
@@ -533,7 +561,6 @@ def getExtraFeatures(features, records):
     sizes["number"] = sizes["answer"].map(answerNumbers["eye_diameter "])
     extra = pd.DataFrame({
         "airway_suctioning_sum": suctioning.groupby(extubationKeys)["number"].sum(),
-        "epileptic_seizure_count": seizures.groupby(extubationKeys)["conceptId"].count(),
         "mechanical_ventilation_last_mode": modes.groupby(extubationKeys)["answerText"].last(),
         "pupil_right_reactive_last": reactions[reactions["conceptId"] == 21490963].groupby(extubationKeys)["number"].last(),
         "pupil_left_reactive_last": reactions[reactions["conceptId"] == 21491763].groupby(extubationKeys)["number"].last(),
@@ -549,31 +576,33 @@ def getExtraFeatures(features, records):
     extra["pupil_size_difference"] = (extra["pupil_right_size_last"] - extra["pupil_left_size_last"]).abs()
 
     features = features.merge(extra.reset_index(), on=extubationKeys, how="left")
-    features["epileptic_seizure_count"] = features["epileptic_seizure_count"].fillna(0).astype(int)
     features["mechanical_ventilation_last_mode"] = features["mechanical_ventilation_last_mode"].astype("category")
     return features
 
 def getFeatures(goldStandard):
     #24h
-    recentNames = measurementVariables + ["secretions"] + drugVariables + procedureVariables + ["atrial_fibrilation", "epileptic_seizure"]
+    recentNames = measurementVariables + ["secretions"] + drugVariables + procedureVariables + ["atrial_fibrilation", "epileptic_seizure", "delirium"]
     #anytime before extubation in the admission
     admissionNames = [
         "acute_heart_failure", "cardiogenic_shock",
         "sepsis_diagnosis", "suspected_sepsis",
         "pneumonia", "copd",
-        "kidney ", "cardiovascular ", "artial_fibrilation ", "diabetes1 ", "hypertension ",
+        "kidney ", "cardiovascular ", "diabetes1 ", "hypertension ",
         "weight ", "height",
+        "dialysis_line", "resuscitation",
     ]
     recentRecords = cleanRecords(getRecords(goldStandard, recentNames, hoursBefore))
     admissionRecords = cleanRecords(getRecords(goldStandard, admissionNames, admissionHours))
     allRecords = pd.concat([recentRecords, admissionRecords])
-    flagNames = conditionVariables + drugVariables
+    flagNames = conditionVariables + drugVariables + nullProviderObservationVariables
     isFlag = allRecords["name"].isin(flagNames)
     isOrdinal = allRecords["name"].isin(answerNumbers.keys())
     isCategory = allRecords["name"].isin(answerCategories.keys())
     numericalRecords = allRecords[~isFlag & ~isOrdinal & ~isCategory]
     numerical = getNumerical(numericalRecords)
-    ordinal = getOrdinal(allRecords)
+    #pupils per side in getExtraFeatures
+    isPupil = allRecords["name"].isin(["eye_pupillary ", "eye_diameter "])
+    ordinal = getOrdinal(allRecords[~isPupil])
     categories = getCategories(allRecords)
     flags = getFlags(allRecords[isFlag])
     blocks = getBlocks(numericalRecords)
@@ -590,6 +619,35 @@ def getFeatures(goldStandard):
     for column in features.columns:
         if column.endswith("_count"):
             features[column] = features[column].fillna(0).astype(int)
+
+    #forward fill
+    fillRecords = cleanRecords(getRecords(goldStandard, measurementVariables, hoursBefore + fillHours))
+    isFillOrdinal = fillRecords["name"].isin(answerNumbers.keys())
+    isFillCategory = fillRecords["name"].isin(answerCategories.keys())
+    isFillPupil = fillRecords["name"].isin(["eye_pupillary ", "eye_diameter "])
+    fillNumerical = getNumerical(fillRecords[~isFillOrdinal & ~isFillCategory])
+    fillOrdinal = getOrdinal(fillRecords[~isFillPupil])
+    for fill in [fillNumerical, fillOrdinal]:
+        lastColumns = []
+        for column in fill.columns:
+            if column.endswith("_last"):
+                lastColumns.append(column)
+        #same row order as features
+        fill = features[extubationKeys].merge(fill[extubationKeys + lastColumns], on=extubationKeys, how="left")
+        for column in lastColumns:
+            if column in features.columns:
+                features[column] = features[column].fillna(fill[column])
+            else:
+                features[column] = fill[column]
+
+    #hours between last measurement and predict time
+    sinceRecords = fillRecords[~isFillCategory & ~isFillPupil]
+    sinceColumns = {}
+    for name in sinceRecords["name"].unique():
+        nameRecords = sinceRecords[sinceRecords["name"] == name]
+        sinceColumns[f"{name}_hours_since"] = nameRecords.groupby(extubationKeys)["hoursToExtubation"].min() - gapHours
+    features = features.merge(pd.DataFrame(sinceColumns).reset_index(), on=extubationKeys, how="left")
+
     #many columns added one by one, copy puts them back together (fragmented warning)
     features = features.copy()
 
@@ -610,6 +668,28 @@ def getFeatures(goldStandard):
     features["age"] = features["extubationTime"].dt.year - features["year_of_birth"]
     features = features.drop(columns="year_of_birth")
 
+    #admission type and apache iv category
+    visitIdList = []
+    for visitId in goldStandard["visit_occurrence_id"].unique():
+        visitIdList.append(str(visitId))
+    admissionSql = f"""
+    SELECT visit_occurrence_id, observation_source_value AS source, TRIM(value_source_value) AS value, observation_datetime AS time
+    FROM observation
+    WHERE provider_id IS NOT NULL AND visit_occurrence_id IN ({", ".join(visitIdList)}) AND observation_source_value IN ('NICE Opname type', 'NICE APACHEIV diagnosen')
+    """
+    admissions = client.query(admissionSql).to_dataframe().sort_values("time")
+    #medisch or spoed chirurgie
+    admissionTypes = admissions[admissions["source"] == "NICE Opname type"].drop_duplicates("visit_occurrence_id").copy()
+    admissionTypes["emergency_surgery"] = (admissionTypes["value"] == "Spoed chirurgie").astype(int)
+    #Non operative respiratory Pneumonia becomes respiratory
+    apache = admissions[admissions["source"] == "NICE APACHEIV diagnosen"].drop_duplicates("visit_occurrence_id").copy()
+    system = apache["value"].str.split(" - ").str[0].str.lower().str.replace("non-operative ", "").str.replace("post-operative ", "")
+    mainSystems = ["cardiovascular", "respiratory", "neurologic", "gastro-intestinal", "trauma"]
+    apache["admission_category"] = system.where(system.isin(mainSystems), "other")
+    features = features.merge(admissionTypes[["visit_occurrence_id", "emergency_surgery"]], on="visit_occurrence_id", how="left")
+    features = features.merge(apache[["visit_occurrence_id", "admission_category"]], on="visit_occurrence_id", how="left")
+    features["admission_category"] = features["admission_category"].astype("category")
+
     return getExtraFeatures(features, recentRecords)
 
 modelGroups = {
@@ -620,10 +700,10 @@ modelGroups = {
 }
 #engineered so we need to add it explicitly to groups
 extraGroups = {
-    "neuro": ["gcs_total", "pupil_right_reactive_last", "pupil_left_reactive_last", "pupil_right_size_last", "pupil_left_size_last", "pupil_both_reactive", "pupil_any_unreactive", "pupil_size_mean", "pupil_size_difference"],
+    "neuro": ["gcs_total", "pupil_right_reactive_last", "pupil_left_reactive_last", "pupil_right_size_last", "pupil_left_size_last", "pupil_both_reactive", "pupil_any_unreactive", "pupil_size_mean", "pupil_size_difference", "delirium"],
     "pulmonary": ["rsbi"],
-    #no records in last 24h so as yes/no over the admission in every model
-    "demographic": ["age", "comorbidity_count", "has_comorbidity", "ventilation_hours", "bmi", "acute_heart_failure", "cardiogenic_shock"],
+    #no records last 24h so yes/no over the admission
+    "demographic": ["age", "comorbidity_count", "has_comorbidity", "ventilation_hours", "bmi", "acute_heart_failure", "cardiogenic_shock", "dialysis_line", "resuscitation", "emergency_surgery", "admission_category"],
 }
 
 #cohort columns for everyone
